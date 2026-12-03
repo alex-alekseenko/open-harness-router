@@ -21,6 +21,7 @@ import pytest
 import pytest_asyncio
 import yaml
 from pytest_httpx import HTTPXMock
+from starlette.requests import Request
 
 from auth.chatgpt_oauth import ChatGPTTokenStore, _b64url
 from main import create_app
@@ -192,12 +193,12 @@ async def subscription_client(
 
 
 async def _post_messages(
-    client: httpx.AsyncClient, model: str, messages: list[dict[str, Any]]
+    client: httpx.AsyncClient, model: str, messages: list[dict[str, Any]], *, stream: bool = False
 ) -> httpx.Response:
     return await client.post(
         "/v1/messages",
         headers={"authorization": "Bearer ohr-local", "anthropic-version": "2023-06-01"},
-        json={"model": model, "max_tokens": 500, "messages": messages},
+        json={"model": model, "max_tokens": 500, "messages": messages, "stream": stream},
     )
 
 
@@ -228,6 +229,23 @@ async def test_non_streaming_completed_aggregates_full_response(
     assert upstream.headers["authorization"] == f"Bearer {stored['access_token']}"
     assert upstream.headers["chatgpt-account-id"] == "acc-int"
     assert upstream.headers["originator"] == "codex-tui"
+
+
+async def test_responses_alias_uses_subscription_messages_pipeline(
+    subscription_client: httpx.AsyncClient, httpx_mock: HTTPXMock
+) -> None:
+    httpx_mock.add_response(url=SUBSCRIPTION_URL, content=_sse([_completed_event("hi there")]))
+    response = await subscription_client.post(
+        "/v1/responses",
+        headers={"authorization": "Bearer client-credential"},
+        json={"model": "OAI/gpt-test", "input": "hello"},
+    )
+    assert response.status_code == 200
+    assert response.json()["status"] == "completed"
+    upstream = httpx_mock.get_request()
+    assert upstream is not None
+    assert upstream.headers["chatgpt-account-id"] == "acc-int"
+    assert upstream.headers["authorization"] == f"Bearer {_fake_jwt()}"
 
 
 async def test_non_streaming_incomplete_keeps_partial_answer(
@@ -511,12 +529,41 @@ async def test_flat_stream_error_preserves_message(
     assert event["message"] in response.json()["error"]["message"]
 
 
+@pytest.mark.parametrize("terminal", [False, True])
+async def test_subscription_stream_requires_terminal_event(
+    subscription_client: httpx.AsyncClient, httpx_mock: HTTPXMock, terminal: bool
+) -> None:
+    events = [{"type": "response.output_text.delta", "delta": "partial answer"}]
+    if terminal:
+        events.append(_completed_event("partial answer"))
+    httpx_mock.add_response(url=SUBSCRIPTION_URL, content=_sse(events))
+    response = await _post_messages(
+        subscription_client, "OAI/gpt-test", [{"role": "user", "content": "hi"}], stream=True
+    )
+    assert response.status_code == 200
+    assert "partial answer" in response.text
+    if terminal:
+        assert "event: message_stop" in response.text
+        assert "event: error" not in response.text
+    else:
+        assert "event: error" in response.text
+        assert "event: message_stop" not in response.text
+
+
 @pytest.mark.parametrize("phase", ["opening", "reading"])
+@pytest.mark.parametrize("cancellation", ["signal", "disconnect"])
 async def test_cancellation_during_subscription_aggregation(
-    subscription_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, phase: str
+    subscription_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    phase: str,
+    cancellation: str,
 ) -> None:
     provider = subscription_client._transport.app.state.registry.providers["chatgpt_subscription"]
     paused, closed = asyncio.Event(), asyncio.Event()
+    disconnected = asyncio.Event()
+
+    async def is_disconnected(request: Request) -> bool:
+        return disconnected.is_set()
 
     async def stall():
         paused.set()
@@ -536,12 +583,16 @@ async def test_cancellation_during_subscription_aggregation(
         return Stream()
 
     monkeypatch.setattr(provider, "create_stream", open_stream)
+    monkeypatch.setattr(Request, "is_disconnected", is_disconnected)
     task = asyncio.create_task(
         _post_messages(subscription_client, "OAI/gpt-test", [{"role": "user", "content": "hi"}])
     )
     try:
         await asyncio.wait_for(paused.wait(), 2)
-        assert provider.cancel_request(next(iter(provider.active_requests)))
+        if cancellation == "disconnect":
+            disconnected.set()
+        else:
+            assert provider.cancel_request(next(iter(provider.active_requests)))
         response = await asyncio.wait_for(task, 2)
         assert response.status_code == 499
         assert not provider.active_requests

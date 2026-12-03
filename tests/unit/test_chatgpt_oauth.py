@@ -18,6 +18,8 @@ from auth.chatgpt_oauth import (
     _b64url,
     _merge_token_response,
     build_authorize_url,
+    exchange_code,
+    refresh_tokens,
 )
 from routing.schema import ProviderCfg
 
@@ -99,8 +101,32 @@ class TestTokenStore:
         store.save(partial)
         assert store.load() is None
 
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("account_id", {"id": "acc"}), ("access_token", 1), ("expires_at", "nan")],
+    )
+    def test_malformed_required_field_is_absent(
+        self, tmp_path: Path, field: str, value: object
+    ) -> None:
+        store = ChatGPTTokenStore(tmp_path / "auth.json")
+        store.save({**_fresh_credential(), field: value})
+        assert store.load() is None
+
 
 class TestTokenResponse:
+    @pytest.mark.parametrize("operation", ["exchange", "refresh"])
+    def test_token_endpoint_error_does_not_echo_body(self, operation: str) -> None:
+        transport = httpx.MockTransport(
+            lambda request: httpx.Response(400, json={"error_description": "private details"})
+        )
+        with httpx.Client(transport=transport) as client, pytest.raises(ChatGPTAuthError) as error:
+            if operation == "exchange":
+                exchange_code(client, "code", "verifier")
+            else:
+                refresh_tokens(client, _fresh_credential())
+        assert "400" in str(error.value)
+        assert "private details" not in str(error.value)
+
     @pytest.mark.parametrize("invalid", [None, "", "   ", 42])
     def test_rejects_unusable_account_id_before_replacing_credential(self, invalid: object) -> None:
         previous = _fresh_credential()
@@ -281,7 +307,37 @@ async def test_refresh_http_preserves_optional_fields(tmp_path: Path, httpx_mock
         assert current[key] == previous[key]
 
 
-@pytest.mark.parametrize("interruption", ["relogin", "delete", "cancel"])
+async def test_concurrent_callers_share_one_refresh_worker(tmp_path: Path, monkeypatch) -> None:
+    store = ChatGPTTokenStore(tmp_path / "auth.json")
+    store.save({**_fresh_credential(), "expires_at": 1})
+    started, finish = asyncio.Event(), asyncio.Event()
+    dispatched = 0
+
+    async def to_thread(*args):
+        nonlocal dispatched
+        dispatched += 1
+        started.set()
+        await finish.wait()
+        return _fresh_credential()
+
+    monkeypatch.setattr("auth.chatgpt_oauth.asyncio.to_thread", to_thread)
+    first = asyncio.create_task(ChatGPTOAuthProvider(store).get_auth_headers())
+    await asyncio.wait_for(started.wait(), 2)
+    second = asyncio.create_task(
+        ChatGPTOAuthProvider(ChatGPTTokenStore(store.path)).get_auth_headers()
+    )
+    await asyncio.sleep(0)
+    first.cancel()
+    finish.set()
+    cancelled, headers = await asyncio.gather(first, second, return_exceptions=True)
+    assert isinstance(cancelled, asyncio.CancelledError)
+    assert headers["chatgpt-account-id"] == "acc-123"
+    assert dispatched == 1
+
+
+@pytest.mark.parametrize(
+    "interruption", ["relogin", "relogin-rejected-refresh", "delete", "cancel"]
+)
 async def test_inflight_rotation(tmp_path: Path, monkeypatch, interruption: str) -> None:
     store = ChatGPTTokenStore(tmp_path / "auth.json")
     store.save({**_fresh_credential("old"), "expires_at": 1})
@@ -292,6 +348,8 @@ async def test_inflight_rotation(tmp_path: Path, monkeypatch, interruption: str)
         calls.append(previous["account_id"])
         entered.set()
         assert release.wait(5)
+        if interruption == "relogin-rejected-refresh":
+            raise ChatGPTAuthError("the old refresh token was rejected")
         return {**_fresh_credential("old"), "refresh_token": "rotated"}
 
     monkeypatch.setattr("auth.chatgpt_oauth.refresh_tokens", refresh)
@@ -299,7 +357,7 @@ async def test_inflight_rotation(tmp_path: Path, monkeypatch, interruption: str)
     task = asyncio.create_task(provider.get_auth_headers())
     try:
         assert await asyncio.to_thread(entered.wait, 3)
-        if interruption == "relogin":
+        if interruption.startswith("relogin"):
             replacement = _fresh_credential("new")
             ChatGPTTokenStore(store.path).save(replacement)
         elif interruption == "delete":
@@ -308,7 +366,7 @@ async def test_inflight_rotation(tmp_path: Path, monkeypatch, interruption: str)
             task.cancel()
     finally:
         release.set()
-    if interruption == "relogin":
+    if interruption.startswith("relogin"):
         assert (await task)["chatgpt-account-id"] == "new"
         assert store.load() == replacement
     elif interruption == "delete":

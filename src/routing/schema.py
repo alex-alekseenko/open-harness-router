@@ -435,7 +435,7 @@ class ProviderCfg(BaseModel):
             )
         if not self.tls_verify_hostname:
             raise ValueError("chatgpt_oauth requires TLS hostname verification")
-        if self.base_url != CHATGPT_SUBSCRIPTION_ENDPOINT and self.responses_base_url:
+        if self.responses_base_url is not None:
             raise ValueError("chatgpt_oauth does not support responses_base_url")
         return self
 

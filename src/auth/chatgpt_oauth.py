@@ -7,9 +7,9 @@ stored under ``state/chatgpt_auth.json`` (0600) and refreshed
 automatically. The router never reads the Codex CLI's own ``auth.json`` --
 this is a separate, independently issued credential for the same account.
 
-Credential writers (the login CLI and any number of running router
-processes) coordinate through one advisory lock on the store's directory,
-so a re-login can never interleave with a refresh's read-modify-write.
+Credential writers share a short write lock on the store. Refreshes also
+share a separate lock so a login can replace credentials during a refresh
+without the older refresh overwriting them.
 
 Request contract for the subscription backend (verified against the Codex
 CLI binary and the CLIProxyAPI reference implementation):
@@ -31,6 +31,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import math
 import os
 import tempfile
 import time
@@ -66,7 +67,7 @@ SUBSCRIPTION_ENDPOINT = "https://chatgpt.com/backend-api/codex"
 # Refresh 5 minutes before expiry; tokens live ~1 hour.
 _REFRESH_MARGIN_S = 300
 
-_REQUIRED_STORE_FIELDS = ("access_token", "refresh_token", "account_id", "expires_at")
+_REQUIRED_STORE_TEXT = ("access_token", "refresh_token", "account_id")
 
 
 class ChatGPTAuthError(RuntimeError):
@@ -170,7 +171,7 @@ def exchange_code(http: httpx.Client, code: str, code_verifier: str) -> dict[str
         timeout=30.0,
     )
     if response.status_code != 200:
-        raise ChatGPTAuthError(f"token exchange failed: {response.status_code} {response.text}")
+        raise ChatGPTAuthError(f"token exchange failed (HTTP {response.status_code})")
     body = response.json()
     if not body.get("access_token") or not body.get("refresh_token"):
         raise ChatGPTAuthError("token exchange response missing access_token/refresh_token")
@@ -200,7 +201,9 @@ def refresh_tokens(http: httpx.Client, previous: dict[str, Any]) -> dict[str, An
         timeout=30.0,
     )
     if response.status_code != 200:
-        raise ChatGPTAuthError(f"token refresh failed: {response.status_code} {response.text}")
+        raise ChatGPTAuthError(
+            f"token refresh failed (HTTP {response.status_code}); run cli.chatgpt_login if revoked"
+        )
     body = response.json()
     if not body.get("access_token"):
         raise ChatGPTAuthError("token refresh response missing access_token")
@@ -232,7 +235,23 @@ class ChatGPTTokenStore:
             data = json.loads(self.path.read_text())
         except (OSError, ValueError):
             return None
-        if not isinstance(data, dict) or any(not data.get(f) for f in _REQUIRED_STORE_FIELDS):
+        if not isinstance(data, dict):
+            return None
+        for field in _REQUIRED_STORE_TEXT:
+            value = data.get(field)
+            if (
+                not isinstance(value, str)
+                or not value
+                or not value.isascii()
+                or not value.isprintable()
+                or " " in value
+            ):
+                return None
+        try:
+            expires_at = float(data["expires_at"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return None
+        if isinstance(data["expires_at"], bool) or not math.isfinite(expires_at) or expires_at <= 0:
             return None
         return data
 
@@ -281,6 +300,8 @@ class ChatGPTTokenStore:
 class ChatGPTOAuthProvider:
     """Use disk as the source of truth; never resurrect a removed credential."""
 
+    _refresh_tasks: dict[tuple[asyncio.AbstractEventLoop, Path], asyncio.Task[dict[str, Any]]] = {}
+
     def __init__(self, store: ChatGPTTokenStore) -> None:
         self._store = store
 
@@ -304,15 +325,36 @@ class ChatGPTOAuthProvider:
             previous = self._require_data()
             if self._is_fresh(previous):
                 return previous
-            with httpx.Client() as http:
-                new = refresh_tokens(http, previous)
+            try:
+                with httpx.Client() as http:
+                    new = refresh_tokens(http, previous)
+            except (ChatGPTAuthError, httpx.RequestError):
+                current = self._store.load()
+                if current is not None and current != previous and self._is_fresh(current):
+                    return current
+                raise
             return self._store.publish_refresh(previous, new)
 
     async def get_auth_headers(self) -> dict[str, str]:
         data = self._require_data()
-        if not self._is_fresh(data):
-            data = await asyncio.to_thread(self._rotate)
-        return self._headers(data)
+        if self._is_fresh(data):
+            return self._headers(data)
+
+        key = (asyncio.get_running_loop(), self._store.path.resolve())
+        task = self._refresh_tasks.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(asyncio.to_thread(self._rotate))
+            self._refresh_tasks[key] = task
+
+            def forget(completed: asyncio.Task[dict[str, Any]]) -> None:
+                if self._refresh_tasks.get(key) is completed:
+                    self._refresh_tasks.pop(key)
+                if not completed.cancelled():
+                    # All callers can leave before the shared refresh ends.
+                    completed.exception()
+
+            task.add_done_callback(forget)
+        return self._headers(await asyncio.shield(task))
 
     def _headers(self, data: dict[str, Any]) -> dict[str, str]:
         return {

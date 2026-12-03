@@ -24,10 +24,10 @@ flowchart TD
   IDs. Translation errors identify the first failing field or unsupported block.
 - Codex uses native Responses when `responses_base_url` is configured.
   An API-key `openai-translate` provider with `api_flavor: responses` also serves
-  native Responses using its `base_url`. A `chatgpt_oauth` provider instead uses
-  that flavor for Messages translation only: it has no native Responses transport
-  and cannot be `responses_default`. The flavor is invalid for `passthrough`.
-  Other own-key providers use Responses ↔ Messages mappers and the same pipeline.
+  native Responses using its `base_url`. A `chatgpt_oauth` provider uses the
+  Messages translation pipeline and can serve explicit model aliases through
+  the Responses adapter. It cannot be `responses_default`. The flavor is
+  invalid for `passthrough`. Other own-key providers use the same adapter.
 - `default` controls the Messages fallback; `responses_default` independently
   controls the Responses fallback. Explicit model rules take precedence.
 - Image generation and edits use only the explicitly authenticated native

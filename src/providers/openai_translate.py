@@ -44,6 +44,7 @@ from pydantic import BaseModel, SecretStr, ValidationError
 
 from auth.chatgpt_oauth import (
     SUBSCRIPTION_ENDPOINT,
+    ChatGPTAuthError,
     ChatGPTOAuthProvider,
     ChatGPTTokenStore,
 )
@@ -521,13 +522,16 @@ class OpenAITranslateProvider:
             async def async_auth_flow(
                 _self, request: httpx.Request  # noqa: N805
             ) -> AsyncGenerator[httpx.Request, httpx.Response]:
-                destination = str(request.url)
-                if not destination.startswith(SUBSCRIPTION_ENDPOINT):
-                    raise httpx.ConnectError(
-                        "refusing to attach the ChatGPT subscription credential "
-                        f"to a non-subscription destination: {destination}"
+                if request.url != httpx.URL(f"{SUBSCRIPTION_ENDPOINT}/responses"):
+                    raise APIError(
+                        "refusing to attach the ChatGPT subscription credential to this endpoint",
+                        request,
+                        body=None,
                     )
-                headers = await oauth.get_auth_headers()
+                try:
+                    headers = await oauth.get_auth_headers()
+                except ChatGPTAuthError as exc:
+                    raise APIError(str(exc), request, body=None) from exc
                 for key, value in headers.items():
                     request.headers[key] = value
                 yield request
@@ -535,7 +539,11 @@ class OpenAITranslateProvider:
         return _SubscriptionAuth()
 
     async def create_chat_completion(
-        self, request: dict[str, Any], request_id: str | None = None
+        self,
+        request: dict[str, Any],
+        request_id: str | None = None,
+        *,
+        client_channel: ClientChannel | None = None,
     ) -> dict[str, Any]:
         """Perform a non-streaming request to the upstream with cancellation support.
 
@@ -545,6 +553,7 @@ class OpenAITranslateProvider:
         Args:
             request: OpenAI request body (Chat Completions or Responses).
             request_id: identifier for cooperative cancellation.
+            client_channel: transport status while aggregating a subscription response.
 
         Returns:
             OpenAI response as a dict.
@@ -559,14 +568,23 @@ class OpenAITranslateProvider:
         if self.cfg.chatgpt_oauth:
             if not request_id:
                 return await self._aggregate_subscription(request, None)
+            cancel_event = self.active_requests[request_id]
             work = asyncio.create_task(self._aggregate_subscription(request, request_id))
-            cancelled = asyncio.create_task(self.active_requests[request_id].wait())
+            cancelled = asyncio.create_task(
+                self._wait_for_subscription_cancel(cancel_event, client_channel)
+            )
             try:
-                await asyncio.wait((work, cancelled), return_when=asyncio.FIRST_COMPLETED)
-                if self.active_requests[request_id].is_set():
+                subscription_done, _ = await asyncio.wait(
+                    (work, cancelled), return_when=asyncio.FIRST_COMPLETED
+                )
+                if cancelled in subscription_done:
+                    cancelled.result()
+                    raise ProviderError("Request cancelled by client", 499)
+                if cancel_event.is_set():
                     raise ProviderError("Request cancelled by client", 499)
                 return await work
             finally:
+                cancel_event.set()
                 work.cancel()
                 cancelled.cancel()
                 await asyncio.gather(work, cancelled, return_exceptions=True)
@@ -612,6 +630,19 @@ class OpenAITranslateProvider:
         finally:
             if request_id and request_id in self.active_requests:
                 del self.active_requests[request_id]
+
+    @staticmethod
+    async def _wait_for_subscription_cancel(
+        event: asyncio.Event, channel: ClientChannel | None
+    ) -> None:
+        if channel is None:
+            await event.wait()
+            return
+        while not event.is_set():
+            if await channel.is_disconnected():
+                return
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(event.wait(), timeout=0.1)
 
     async def _aggregate_subscription(
         self, request: dict[str, Any], request_id: str | None
@@ -1050,9 +1081,10 @@ class OpenAITranslateProvider:
                 streaming_completion = await self.create_stream(
                     openai_request, request_id
                 )
-            except ProviderError as exc:
-                if request_id and request_id in self.active_requests:
-                    del self.active_requests[request_id]
+            except BaseException as exc:
+                self.active_requests.pop(request_id, None)
+                if not isinstance(exc, ProviderError):
+                    raise
                 # Terminal failure before the stream starts: SDK attempts are
                 # exhausted. Without this log entry, the incident is only
                 # visible as a client-side failure.
@@ -1080,6 +1112,7 @@ class OpenAITranslateProvider:
                     self,
                     request_id,
                     reasoning_cache=self._reasoning_cache,
+                    require_terminal_event=self.cfg.chatgpt_oauth,
                 )
                 if is_responses
                 else convert_openai_streaming_to_claude_with_cancellation(
@@ -1110,7 +1143,9 @@ class OpenAITranslateProvider:
             )
 
         try:
-            openai_response = await self.create_chat_completion(openai_request, request_id)
+            openai_response = await self.create_chat_completion(
+                openai_request, request_id, client_channel=client_channel
+            )
         except ProviderError as exc:
             logger.warning(
                 "upstream error on non-streaming request; returning error response",
