@@ -15,6 +15,8 @@ from conversion.responses_ingress import (
     can_translate_responses,
     has_encrypted_agent_message,
     is_trusted_openai_responses_url,
+    omit_codex_thread_receipts,
+    omit_empty_message_text,
     unsupported_encrypted_agent_message,
 )
 from dependencies import LoggerDep, RegistryDep
@@ -49,20 +51,20 @@ def _is_trusted_openai_agent_route(
     )
 
 
-def _normalize_access_programs(payload: dict[str, Any]) -> dict[str, Any]:
-    """Remove Codex's inert standard access marker only from compatibility routes."""
-    if "access_programs" not in payload:
-        return payload
-    if payload["access_programs"] != _STANDARD_ACCESS_PROGRAMS:
+def _normalize_custom_responses(payload: dict[str, Any]) -> dict[str, Any]:
+    """Adapt Codex-only request fields for third-party Responses providers."""
+    if "access_programs" in payload and payload["access_programs"] != _STANDARD_ACCESS_PROGRAMS:
         raise UpstreamError(
             "access_programs is supported only by the official OpenAI Responses endpoint. "
             "The selected custom model route cannot safely honor a nonstandard program selection.",
             400,
             "unsupported_access_programs",
         )
-    normalized = payload.copy()
-    del normalized["access_programs"]
-    return normalized
+    if "access_programs" in payload:
+        payload = payload.copy()
+        del payload["access_programs"]
+
+    return omit_codex_thread_receipts(payload)
 
 
 @router.websocket("/v1/responses")
@@ -205,7 +207,9 @@ async def create_response(
             if not trusted_agent_route:
                 adapted = adapt_agent_messages(payload)
                 if not official_responses_route:
-                    adapted = _normalize_access_programs(adapted)
+                    adapted = _normalize_custom_responses(adapted)
+                    if decision.provider.cfg.responses_omit_empty_text:
+                        adapted = omit_empty_message_text(adapted)
                 if adapted is not payload:
                     raw_body = json.dumps(adapted).encode()
             elif not http_request.headers.get("authorization") and has_encrypted_agent_message(
@@ -218,7 +222,7 @@ async def create_response(
         else:
             if has_encrypted_agent_message(payload):
                 raise unsupported_encrypted_agent_message()
-            payload = _normalize_access_programs(payload)
+            payload = _normalize_custom_responses(payload)
             result = await handle_translated_responses(
                 payload, decision.provider, http_request, decision.upstream_model, decision.limits
             )

@@ -55,6 +55,20 @@ _PLAINTEXT_AGENT_MESSAGE = {
     "recipient": "/root/worker",
     "content": [{"type": "input_text", "text": "Plaintext task"}],
 }
+_CODEX_THREAD_RECEIPT = {
+    "type": "function_call_output",
+    "id": "fco_receipt",
+    "namespace": "codex_tui",
+    "name": "send_message_to_thread",
+    "output": "Synthetic delivery receipt",
+    "internal_chat_message_metadata_passthrough": {"turn_id": "test", "create_time": 0},
+}
+_CODEX_CREATION_RECEIPT = {
+    **_CODEX_THREAD_RECEIPT,
+    "id": "fco_creation",
+    "name": "create_thread",
+    "output": "Synthetic thread creation receipt",
+}
 _STANDARD_ACCESS_PROGRAMS = {"cyber": "standard"}
 
 
@@ -84,6 +98,7 @@ async def codex_client(
                 "base_url": "https://api.kimi.com/coding/",
                 "responses_base_url": "https://api.kimi.com/coding/v1",
                 "responses_custom_tools_as_functions": ["exec"],
+                "responses_omit_empty_text": getattr(request, "param", None) == "omit-empty-text",
                 "forward_client_auth": False,
                 "api_key_env": "KIMI_TEST_KEY",
                 "auth_header": "x-api-key",
@@ -120,7 +135,7 @@ async def codex_client(
         ],
         "default": {"provider": "anthropic"},
     }
-    if getattr(request, "param", False):
+    if getattr(request, "param", False) not in (False, "omit-empty-text"):
         catalog_path = tmp_path / "native-models.json"
         catalog_path.write_text(json.dumps({"models": [_NATIVE_MODEL], "identity": "private"}))
         config["codex_catalog_path"] = str(catalog_path)
@@ -146,6 +161,7 @@ async def codex_client(
         }
         if request.param == "own-key-native":
             config["providers"]["codex_openai"]["api_key_env"] = "KIMI_TEST_KEY"
+            config["providers"]["codex_openai"]["responses_omit_empty_text"] = True
         if request.param == "not-default-api-key":
             config["providers"]["default_codex"] = {
                 "type": "passthrough",
@@ -277,6 +293,251 @@ async def test_custom_native_responses_receives_plaintext_agent_task_as_user_mes
     }
 
 
+@pytest.mark.parametrize("codex_client", ["omit-empty-text"], indirect=True)
+async def test_kimi_continues_tool_history_with_empty_text_blocks(
+    codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock
+) -> None:
+    task = {"type": "input_text", "text": "Read the tool result and reply."}
+    whitespace = {"type": "input_text", "text": " \n "}
+    block = {"type": "input_image", "image_url": "https://images.example/test.png"}
+    call = {
+        "type": "function_call",
+        "name": "echo",
+        "call_id": "call_1",
+        "arguments": '{"note":""}',
+    }
+    tool_result = {"type": "function_call_output", "call_id": "call_1", "output": ""}
+    received: list[dict[str, Any]] = []
+
+    def kimi(request: httpx.Request) -> httpx.Response:
+        received.extend(json.loads(request.content)["input"])
+        if any(
+            part.get("type") in {"input_text", "output_text"} and part.get("text") == ""
+            for item in received
+            for part in item.get("content", [])
+        ):
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Invalid request: text content is empty"}},
+            )
+        return httpx.Response(200, json=_RESPONSE)
+
+    httpx_mock.add_callback(kimi, url=_URL)
+    response = await codex_client.post(
+        "/v1/responses",
+        json={
+            "model": "kimi-for-coding",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": ""}, task, whitespace, block],
+                },
+                {
+                    "id": "msg_empty",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": ""}],
+                },
+                call,
+                tool_result,
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert received == [{"role": "user", "content": [task, whitespace, block]}, call, tool_result]
+    assert response.json() == _RESPONSE
+
+
+@pytest.mark.parametrize("codex_client", ["omit-empty-text"], indirect=True)
+async def test_kimi_omits_empty_text_after_plaintext_task_conversion(
+    codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock
+) -> None:
+    httpx_mock.add_response(url=_URL, json=_RESPONSE)
+    content = _PLAINTEXT_AGENT_MESSAGE["content"]
+    response = await codex_client.post(
+        "/v1/responses",
+        json={
+            "model": "kimi-for-coding",
+            "input": [
+                _CODEX_THREAD_RECEIPT,
+                {
+                    **_PLAINTEXT_AGENT_MESSAGE,
+                    "content": [{"type": "input_text", "text": ""}, *content],
+                },
+            ],
+        },
+    )
+    assert response.status_code == 200
+    outbound = httpx_mock.get_request()
+    assert outbound is not None
+    assert json.loads(outbound.content)["input"] == [
+        {"type": "message", "role": "user", "content": content},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("codex_client", "model", "url"),
+    [
+        (False, "kimi-for-coding", _URL),
+        ("own-key-native", "gpt-native", "https://api.openai.com/v1/responses"),
+    ],
+    indirect=["codex_client"],
+)
+async def test_native_responses_preserves_empty_text_on_unmodified_routes(
+    codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock, model: str, url: str
+) -> None:
+    httpx_mock.add_response(url=url, json=_RESPONSE)
+    body = json.dumps(
+        {
+            "model": model,
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": ""}]},
+                {"role": "user", "content": "Hello"},
+            ],
+        },
+        indent=2,
+    ).encode()
+    response = await codex_client.post(
+        "/v1/responses", content=body, headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 200
+    outbound = httpx_mock.get_request()
+    assert outbound is not None
+    assert outbound.content == body
+
+
+@pytest.mark.parametrize(
+    "receipt",
+    [
+        _CODEX_THREAD_RECEIPT,
+        _CODEX_CREATION_RECEIPT,
+        {
+            **_CODEX_CREATION_RECEIPT,
+            "name": "new_work_operation",
+            "output": '{"call_id":"ignored"}',
+        },
+        {
+            **_CODEX_CREATION_RECEIPT,
+            "call_id": None,
+            "internal_chat_message_metadata_passthrough": {},
+        },
+        {
+            **_CODEX_CREATION_RECEIPT,
+            "call_id": "",
+            "internal_chat_message_metadata_passthrough": {"future_key": "value"},
+        },
+    ],
+    ids=["delivery", "creation", "future-operation", "creation-null-id", "creation-empty-id"],
+)
+async def test_custom_native_responses_drops_codex_thread_receipts_and_keeps_tool_history(
+    codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock, receipt: dict[str, Any]
+) -> None:
+    httpx_mock.add_response(url=_URL, json=_RESPONSE)
+    paired_call = {
+        "type": "function_call",
+        "call_id": "call_test",
+        "namespace": "codex_tui",
+        "name": receipt["name"],
+        "arguments": "{}",
+    }
+    paired_output = {**receipt, "id": "fco_paired", "call_id": "call_test"}
+    response = await codex_client.post(
+        "/v1/responses",
+        json={
+            "model": "kimi-for-coding",
+            "input": [receipt, _PLAINTEXT_AGENT_MESSAGE, paired_call, paired_output],
+        },
+    )
+    assert response.status_code == 200
+    outbound = httpx_mock.get_request()
+    assert outbound is not None
+    assert json.loads(outbound.content)["input"] == [
+        {"type": "message", "role": "user", "content": _PLAINTEXT_AGENT_MESSAGE["content"]},
+        paired_call,
+        paired_output,
+    ]
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"namespace": "other_namespace"},
+        {"internal_chat_message_metadata_passthrough": None},
+        {"internal_chat_message_metadata_passthrough": "not an object"},
+        {"type": "custom_tool_call_output"},
+        {"call_id": 0},
+        {"call_id": False},
+        {"call_id": " "},
+        {"call_id": "call_unpaired"},
+        {"name": None},
+        {"name": ""},
+        {"name": []},
+    ],
+    ids=[
+        "different-namespace",
+        "null-metadata",
+        "non-object-metadata",
+        "different-item-type",
+        "numeric-id",
+        "boolean-id",
+        "whitespace-id",
+        "unpaired-id",
+        "null-name",
+        "empty-name",
+        "malformed-name",
+    ],
+)
+async def test_custom_native_responses_preserves_items_outside_thread_receipt_contract(
+    codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock, overrides: dict[str, Any]
+) -> None:
+    httpx_mock.add_response(url=_URL, json=_RESPONSE)
+    item = {**_CODEX_CREATION_RECEIPT, **overrides}
+    message = {"type": "message", "role": "user", "content": "Hello"}
+    body = json.dumps({"model": "kimi-for-coding", "input": [item, message]}, indent=2)
+    response = await codex_client.post(
+        "/v1/responses", content=body, headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 200
+    outbound = httpx_mock.get_request()
+    assert outbound is not None
+    assert outbound.content == body.encode()
+
+
+async def test_custom_native_responses_filters_only_top_level_thread_receipts(
+    codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock
+) -> None:
+    httpx_mock.add_response(url=_URL, json=_RESPONSE)
+    result = {
+        "type": "function_call_output",
+        "call_id": "call_test",
+        "output": json.dumps(_CODEX_CREATION_RECEIPT),
+    }
+    response = await codex_client.post(
+        "/v1/responses",
+        json={
+            "model": "kimi-for-coding",
+            "input": [_CODEX_CREATION_RECEIPT, _CODEX_THREAD_RECEIPT, result],
+        },
+    )
+    assert response.status_code == 200
+    outbound = httpx_mock.get_request()
+    assert outbound is not None
+    assert json.loads(outbound.content)["input"] == [result]
+
+
+async def test_custom_native_responses_leaves_receipt_only_input_validation_to_upstream(
+    codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock
+) -> None:
+    httpx_mock.add_response(url=_URL, json=_RESPONSE)
+    response = await codex_client.post(
+        "/v1/responses", json={"model": "kimi-for-coding", "input": [_CODEX_CREATION_RECEIPT]}
+    )
+    assert response.status_code == 200
+    outbound = httpx_mock.get_request()
+    assert outbound is not None
+    assert json.loads(outbound.content)["input"] == []
+
+
 @pytest.mark.parametrize("codex_client", [True], indirect=True)
 async def test_combined_catalog_preserves_native_metadata(codex_client: httpx.AsyncClient) -> None:
     catalog = (await codex_client.get("/codex/models")).json()
@@ -334,7 +595,15 @@ async def test_encrypted_agent_message_is_forwarded_intact_to_native_gpt(
 ) -> None:
     httpx_mock.add_response(url=url, json=_RESPONSE)
     body = json.dumps(
-        {"model": "gpt-native", "input": [_PLAINTEXT_AGENT_MESSAGE, agent_message]},
+        {
+            "model": "gpt-native",
+            "input": [
+                _CODEX_CREATION_RECEIPT,
+                _CODEX_THREAD_RECEIPT,
+                _PLAINTEXT_AGENT_MESSAGE,
+                agent_message,
+            ],
+        },
         indent=2,
     )
     response = await codex_client.post(
@@ -482,7 +751,7 @@ async def test_nonstandard_access_programs_is_rejected_before_custom_upstream(
     ],
     indirect=["codex_client"],
 )
-async def test_official_openai_responses_preserves_access_programs(
+async def test_official_openai_responses_preserves_access_programs_and_thread_receipts(
     codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock, url: str
 ) -> None:
     httpx_mock.add_response(url=url, json=_RESPONSE)
@@ -490,7 +759,11 @@ async def test_official_openai_responses_preserves_access_programs(
         {
             "model": "gpt-native",
             "access_programs": {"cyber": "named"},
-            "input": "Hello",
+            "input": [
+                _CODEX_CREATION_RECEIPT,
+                _CODEX_THREAD_RECEIPT,
+                {"type": "message", "role": "user", "content": "Hello"},
+            ],
         },
         indent=2,
     )

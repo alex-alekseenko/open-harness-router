@@ -191,6 +191,7 @@ providers:
   #   base_url: https://api.kimi.com/coding/
   #   responses_base_url: https://api.kimi.com/coding/v1
   #   responses_custom_tools_as_functions: [exec]
+  #   responses_omit_empty_text: true
   #   forward_client_auth: false
   #   api_key_env: KIMI_API_KEY
   #   auth_header: x-api-key

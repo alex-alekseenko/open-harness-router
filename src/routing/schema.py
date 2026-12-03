@@ -378,6 +378,8 @@ class ProviderCfg(BaseModel):
     responses_base_url: str | None = None
     responses_forward_client_auth: bool = False
     responses_custom_tools_as_functions: list[str] = Field(default_factory=list)
+    # Compatibility for third-party native Responses upstreams that reject zero-length text.
+    responses_omit_empty_text: bool = False
     api_key_env: str | None = None
     # ChatGPT subscription OAuth: the provider authenticates with the
     # credential from state/chatgpt_auth.json (cli.chatgpt_login) instead
@@ -456,6 +458,10 @@ class ProviderCfg(BaseModel):
                 raise ValueError("responses_base_url requires api_key_env")
             if not self.responses_base_url.startswith(("https://", "http://")):
                 raise ValueError("responses_base_url must be an HTTP(S) URL")
+        if self.responses_omit_empty_text and (
+            self.responses_base_url is None and self.api_flavor != "responses"
+        ):
+            raise ValueError("responses_omit_empty_text requires a native Responses endpoint")
         return self
 
     @model_validator(mode="after")
