@@ -289,6 +289,10 @@ class TestSchemaValidation:
         with pytest.raises(Exception, match="TLS hostname verification"):
             ProviderCfg(**kwargs)
 
+    def test_flag_rejects_native_responses_options(self) -> None:
+        with pytest.raises(ValueError, match="requires a native Responses endpoint"):
+            ProviderCfg(**self._cfg_kwargs(), responses_omit_empty_text=True)
+
 
 async def test_refresh_http_preserves_optional_fields(tmp_path: Path, httpx_mock) -> None:
     store = ChatGPTTokenStore(tmp_path / "auth.json")

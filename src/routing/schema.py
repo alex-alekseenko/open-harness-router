@@ -459,7 +459,8 @@ class ProviderCfg(BaseModel):
             if not self.responses_base_url.startswith(("https://", "http://")):
                 raise ValueError("responses_base_url must be an HTTP(S) URL")
         if self.responses_omit_empty_text and (
-            self.responses_base_url is None and self.api_flavor != "responses"
+            self.chatgpt_oauth
+            or (self.responses_base_url is None and self.api_flavor != "responses")
         ):
             raise ValueError("responses_omit_empty_text requires a native Responses endpoint")
         return self
