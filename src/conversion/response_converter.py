@@ -809,7 +809,9 @@ async def convert_responses_streaming_to_claude_with_cancellation(  # noqa: PLR0
         # Keep the existing graceful finish for API-key routes. Subscription
         # clients need to know that the terminal event never arrived.
         logger.warning(
-            "upstream Responses stream aborted",
+            "upstream subscription stream aborted"
+            if require_terminal_event
+            else "upstream stream aborted; closing anthropic stream gracefully",
             provider=openai_client.name,
             request_id=request_id,
             error_type=type(e).__name__,
