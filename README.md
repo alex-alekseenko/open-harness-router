@@ -78,6 +78,7 @@ providers:
     base_url: https://api.kimi.com/coding/
     responses_base_url: https://api.kimi.com/coding/v1
     responses_custom_tools_as_functions: [exec]
+    responses_omit_empty_text: true
     forward_client_auth: false
     api_key_env: KIMI_API_KEY
     auth_header: x-api-key
@@ -295,6 +296,13 @@ Other tools and providers retain their native format. Tool arguments are
 decoded after the complete function arguments arrive. The example label is
 the Kimi API's reported K2.8 Preview model behind `kimi-for-coding`; check the
 upstream `/models` metadata if that vendor-managed alias changes.
+
+Set `responses_omit_empty_text: true` on a third-party native Responses provider
+such as Kimi if it rejects zero-length text blocks. The router removes
+`input_text` and `output_text` blocks whose text is exactly empty and omits any
+message left empty by that removal. Whitespace, images and tool history are
+preserved. This option defaults to false and applies only to third-party
+native Responses requests.
 
 Model discovery preserves the requesting client's protocol:
 
