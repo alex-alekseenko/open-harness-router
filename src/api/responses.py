@@ -16,6 +16,7 @@ from conversion.responses_ingress import (
     has_encrypted_agent_message,
     is_trusted_openai_responses_url,
     omit_codex_thread_receipts,
+    omit_empty_message_text,
     unsupported_encrypted_agent_message,
 )
 from dependencies import LoggerDep, RegistryDep
@@ -207,6 +208,8 @@ async def create_response(
                 adapted = adapt_agent_messages(payload)
                 if not official_responses_route:
                     adapted = _normalize_custom_responses(adapted)
+                    if decision.provider.cfg.responses_omit_empty_text:
+                        adapted = omit_empty_message_text(adapted)
                 if adapted is not payload:
                     raw_body = json.dumps(adapted).encode()
             elif not http_request.headers.get("authorization") and has_encrypted_agent_message(

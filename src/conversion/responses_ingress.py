@@ -142,6 +142,38 @@ def omit_codex_thread_receipts(payload: dict[str, Any]) -> dict[str, Any]:
     return {**payload, "input": filtered} if len(filtered) != len(items) else payload
 
 
+def omit_empty_message_text(payload: dict[str, Any]) -> dict[str, Any]:
+    """Drop zero-length text blocks from Responses message history."""
+    items = payload.get("input")
+    if not isinstance(items, list):
+        return payload
+    changed = False
+    filtered = []
+    for item in items:
+        if (
+            isinstance(item, dict)
+            and item.get("type", "message") == "message"
+            and item.get("role") in ("user", "assistant", "system", "developer")
+            and isinstance(content := item.get("content"), list)
+        ):
+            kept = [
+                block
+                for block in content
+                if not (
+                    isinstance(block, dict)
+                    and block.get("type") in ("input_text", "output_text")
+                    and block.get("text") == ""
+                )
+            ]
+            if len(kept) != len(content):
+                changed = True
+                if kept:
+                    filtered.append({**item, "content": kept})
+                continue
+        filtered.append(item)
+    return {**payload, "input": filtered} if changed else payload
+
+
 def can_translate_responses(cfg: ProviderCfg) -> bool:
     """Own-key upstreams can use the Messages adapter without leaking Codex auth."""
     return cfg.type == "openai-translate" or not cfg.forward_client_auth

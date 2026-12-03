@@ -105,6 +105,8 @@ profile. OHR turns the plaintext agent task into a user message on custom
 Responses and translated routes.
 Custom routes omit [Codex Work thread receipts](docs/codex-work-thread-receipts.md)
 without a `call_id` and preserve paired tool calls and results.
+For Kimi native Responses, `responses_omit_empty_text: true` removes
+zero-length text blocks when replaying conversation history.
 Encrypted agent tasks can only go to GPT models on the authenticated OpenAI
 Responses fallback.
 Chat Completions providers can opt in to forwarding the requested reasoning

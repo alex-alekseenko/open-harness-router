@@ -98,6 +98,7 @@ async def codex_client(
                 "base_url": "https://api.kimi.com/coding/",
                 "responses_base_url": "https://api.kimi.com/coding/v1",
                 "responses_custom_tools_as_functions": ["exec"],
+                "responses_omit_empty_text": getattr(request, "param", None) == "omit-empty-text",
                 "forward_client_auth": False,
                 "api_key_env": "KIMI_TEST_KEY",
                 "auth_header": "x-api-key",
@@ -134,7 +135,7 @@ async def codex_client(
         ],
         "default": {"provider": "anthropic"},
     }
-    if getattr(request, "param", False):
+    if getattr(request, "param", False) not in (False, "omit-empty-text"):
         catalog_path = tmp_path / "native-models.json"
         catalog_path.write_text(json.dumps({"models": [_NATIVE_MODEL], "identity": "private"}))
         config["codex_catalog_path"] = str(catalog_path)
@@ -160,6 +161,7 @@ async def codex_client(
         }
         if request.param == "own-key-native":
             config["providers"]["codex_openai"]["api_key_env"] = "KIMI_TEST_KEY"
+            config["providers"]["codex_openai"]["responses_omit_empty_text"] = True
         if request.param == "not-default-api-key":
             config["providers"]["default_codex"] = {
                 "type": "passthrough",
@@ -289,6 +291,119 @@ async def test_custom_native_responses_receives_plaintext_agent_task_as_user_mes
             {"type": "message", "role": "user", "content": _PLAINTEXT_AGENT_MESSAGE["content"]},
         ],
     }
+
+
+@pytest.mark.parametrize("codex_client", ["omit-empty-text"], indirect=True)
+async def test_kimi_continues_tool_history_with_empty_text_blocks(
+    codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock
+) -> None:
+    task = {"type": "input_text", "text": "Read the tool result and reply."}
+    whitespace = {"type": "input_text", "text": " \n "}
+    block = {"type": "input_image", "image_url": "https://images.example/test.png"}
+    call = {
+        "type": "function_call",
+        "name": "echo",
+        "call_id": "call_1",
+        "arguments": '{"note":""}',
+    }
+    tool_result = {"type": "function_call_output", "call_id": "call_1", "output": ""}
+    received: list[dict[str, Any]] = []
+
+    def kimi(request: httpx.Request) -> httpx.Response:
+        received.extend(json.loads(request.content)["input"])
+        if any(
+            part.get("type") in {"input_text", "output_text"} and part.get("text") == ""
+            for item in received
+            for part in item.get("content", [])
+        ):
+            return httpx.Response(
+                400,
+                json={"error": {"message": "Invalid request: text content is empty"}},
+            )
+        return httpx.Response(200, json=_RESPONSE)
+
+    httpx_mock.add_callback(kimi, url=_URL)
+    response = await codex_client.post(
+        "/v1/responses",
+        json={
+            "model": "kimi-for-coding",
+            "input": [
+                {
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": ""}, task, whitespace, block],
+                },
+                {
+                    "id": "msg_empty",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": ""}],
+                },
+                call,
+                tool_result,
+            ],
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert received == [{"role": "user", "content": [task, whitespace, block]}, call, tool_result]
+    assert response.json() == _RESPONSE
+
+
+@pytest.mark.parametrize("codex_client", ["omit-empty-text"], indirect=True)
+async def test_kimi_omits_empty_text_after_plaintext_task_conversion(
+    codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock
+) -> None:
+    httpx_mock.add_response(url=_URL, json=_RESPONSE)
+    content = _PLAINTEXT_AGENT_MESSAGE["content"]
+    response = await codex_client.post(
+        "/v1/responses",
+        json={
+            "model": "kimi-for-coding",
+            "input": [
+                _CODEX_THREAD_RECEIPT,
+                {
+                    **_PLAINTEXT_AGENT_MESSAGE,
+                    "content": [{"type": "input_text", "text": ""}, *content],
+                },
+            ],
+        },
+    )
+    assert response.status_code == 200
+    outbound = httpx_mock.get_request()
+    assert outbound is not None
+    assert json.loads(outbound.content)["input"] == [
+        {"type": "message", "role": "user", "content": content},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("codex_client", "model", "url"),
+    [
+        (False, "kimi-for-coding", _URL),
+        ("own-key-native", "gpt-native", "https://api.openai.com/v1/responses"),
+    ],
+    indirect=["codex_client"],
+)
+async def test_native_responses_preserves_empty_text_on_unmodified_routes(
+    codex_client: httpx.AsyncClient, httpx_mock: HTTPXMock, model: str, url: str
+) -> None:
+    httpx_mock.add_response(url=url, json=_RESPONSE)
+    body = json.dumps(
+        {
+            "model": model,
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": ""}]},
+                {"role": "user", "content": "Hello"},
+            ],
+        },
+        indent=2,
+    ).encode()
+    response = await codex_client.post(
+        "/v1/responses", content=body, headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 200
+    outbound = httpx_mock.get_request()
+    assert outbound is not None
+    assert outbound.content == body
 
 
 @pytest.mark.parametrize(
